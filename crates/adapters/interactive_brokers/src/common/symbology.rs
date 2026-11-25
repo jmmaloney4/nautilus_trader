@@ -1321,6 +1321,15 @@ fn futures_contract_from_symbol(
     };
 
     let parsed = parse_futures_code(futures_symbol)?;
+
+    // A contract can still trade in the year after its named month, so a single-digit year looks
+    // back one year, as `resolve_futures_year_from_expiry` does when the expiry is known.
+    // Otherwise `SR3Z6` would resolve to 2036 from 1 January 2027.
+    let reference_year = if parsed.year_digits.len() == 1 {
+        reference_year - 1
+    } else {
+        reference_year
+    };
     let year = resolve_futures_year(parsed.year_digits, reference_year)?;
     let month = futures_month(parsed.month_code)?;
 
@@ -2189,5 +2198,52 @@ mod tests {
         assert_eq!(contract.last_trade_date_or_contract_month, month);
         assert_eq!(contract.right, right);
         assert_eq!(contract.strike, strike);
+    }
+
+    #[rstest]
+    // Contract months resolve the same in the year they name, and forward for later digits.
+    #[case("SR3Z6.XCME", 2026, "202612", "SR3Z6")]
+    #[case("SR3H7.XCME", 2026, "202703", "SR3H7")]
+    #[case("SR3Z9.XCME", 2026, "202912", "SR3Z9")]
+    // From 1 January 2027 a Z6 contract is still the one named, not Z6 of 2036.
+    #[case("SR3Z6.XCME", 2027, "202612", "SR3Z6")]
+    #[case("SR3H7.XCME", 2027, "202703", "SR3H7")]
+    #[case("SR3Z9.XCME", 2027, "202912", "SR3Z9")]
+    // Decade boundary.
+    #[case("SR3Z9.XCME", 2029, "202912", "SR3Z9")]
+    #[case("SR3Z9.XCME", 2030, "202912", "SR3Z9")]
+    #[case("SR3Z0.XCME", 2029, "203012", "SR3Z0")]
+    #[case("SR3Z0.XCME", 2030, "203012", "SR3Z0")]
+    fn test_one_digit_futures_year_looks_back_one_year_from_reference_year(
+        #[case] id: InstrumentId,
+        #[case] reference_year: i32,
+        #[case] month: &str,
+        #[case] native: &str,
+    ) {
+        let contract = instrument_id_to_contract(
+            id,
+            Some("CME"),
+            FuturesYearDigits::Two,
+            reference_year,
+            Some("USD"),
+        );
+
+        assert_eq!(contract.last_trade_date_or_contract_month, month);
+        assert_eq!(contract.local_symbol, native);
+    }
+
+    #[rstest]
+    fn test_two_digit_futures_year_ignores_the_look_back() {
+        for reference_year in [2026, 2027, 2036] {
+            let contract = instrument_id_to_contract(
+                InstrumentId::from("SR3Z26.XCME"),
+                Some("CME"),
+                FuturesYearDigits::Two,
+                reference_year,
+                Some("USD"),
+            );
+
+            assert_eq!(contract.last_trade_date_or_contract_month, "202612");
+        }
     }
 }
