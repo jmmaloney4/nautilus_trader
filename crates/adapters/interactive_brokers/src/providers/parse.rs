@@ -246,7 +246,7 @@ pub fn parse_ib_contract_to_instrument(
         SecurityType::Index => Ok(parse_index_contract(details, instrument_id)),
         SecurityType::CFD => Ok(parse_cfd_contract(details, instrument_id)),
         SecurityType::Commodity => Ok(parse_commodity_contract(details, instrument_id)),
-        SecurityType::Bond => Ok(parse_bond_contract(details, instrument_id)),
+        SecurityType::Bond => parse_bond_contract(details, instrument_id),
         _ => anyhow::bail!("Unsupported security type: {sec_type:?}"),
     }
 }
@@ -755,6 +755,46 @@ mod tests {
 
         assert_eq!(details.contract.last_trade_date_or_contract_month, expiry);
         assert!(details.last_trade_time.is_empty());
+    }
+
+    fn bond_details(currency: &str) -> ContractDetails {
+        ContractDetails {
+            contract: Contract {
+                symbol: Symbol::from("912810TM0"),
+                security_type: SecurityType::Bond,
+                exchange: Exchange::from("SMART"),
+                currency: Currency::from(currency),
+                local_symbol: String::from("912810TM0"),
+                ..Default::default()
+            },
+            min_tick: 0.001,
+            ..Default::default()
+        }
+    }
+
+    #[rstest]
+    fn test_parse_bond_without_currency_falls_back_to_usd() {
+        let instrument = parse_ib_contract_to_instrument(
+            &bond_details(""),
+            InstrumentId::from("912810TM0.SMART"),
+        )
+        .expect("a bond reply with no currency must parse");
+
+        let InstrumentAny::Equity(equity) = instrument else {
+            panic!("bonds use the Equity placeholder");
+        };
+        assert_eq!(equity.quote_currency().code.as_str(), "USD");
+    }
+
+    #[rstest]
+    fn test_parse_bond_with_unknown_currency_returns_error_instead_of_panicking() {
+        let error = parse_ib_contract_to_instrument(
+            &bond_details("ZZZ"),
+            InstrumentId::from("912810TM0.SMART"),
+        )
+        .expect_err("an unresolvable currency must be an error");
+
+        assert!(error.to_string().contains("ZZZ"), "got: {error}");
     }
 
     #[rstest]
@@ -1405,11 +1445,27 @@ fn parse_commodity_contract(
     InstrumentAny::from(instrument)
 }
 
+/// Returns the contract's currency, or `fallback` when IB left the field empty.
+///
+/// IB omits the currency from some bond replies. A non-empty code that cannot be resolved is
+/// returned as an error: `Currency::from` would panic on it inside the request task.
+fn contract_currency(
+    contract: &ibapi::contracts::Contract,
+    fallback: Currency,
+) -> anyhow::Result<Currency> {
+    let code = contract.currency.as_str();
+    if code.is_empty() {
+        return Ok(fallback);
+    }
+
+    Currency::from_str(code).with_context(|| format!("unrecognised IB currency code `{code}`"))
+}
+
 /// Parse bond contract (BOND).
 fn parse_bond_contract(
     details: &ibapi::contracts::ContractDetails,
     instrument_id: InstrumentId,
-) -> InstrumentAny {
+) -> anyhow::Result<InstrumentAny> {
     // Use Equity as a placeholder until Bond type is available in Rust model
     // Note: This is a limitation of the current Nautilus Rust model, not the IB adapter
     let price_precision = tick_size_to_precision(details.min_tick);
@@ -1419,7 +1475,7 @@ fn parse_bond_contract(
     let instrument = Equity::builder()
         .instrument_id(instrument_id)
         .raw_symbol(Symbol::from(details.contract.local_symbol.as_str()))
-        .currency(Currency::from(details.contract.currency.to_string()))
+        .currency(contract_currency(&details.contract, Currency::USD())?)
         .price_precision(price_precision)
         .price_increment(Price::new(details.min_tick, price_precision))
         // Standard lot size for bonds
@@ -1430,5 +1486,5 @@ fn parse_bond_contract(
         .build()
         .unwrap();
 
-    InstrumentAny::from(instrument)
+    Ok(InstrumentAny::from(instrument))
 }
